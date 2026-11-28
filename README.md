@@ -37,7 +37,29 @@ pnpm dev       # development server with /api/generate: http://localhost:5173
 pnpm build     # type-check (client + server) and production bundle in dist/
 pnpm preview   # serve the built bundle with /api/generate, for a quick check
 pnpm start     # production server: dist/ + /api/generate on PORT (run pnpm build first)
+pnpm build:vercel  # build + Vercel Build Output in .vercel/output (used by Vercel)
 ```
+
+## Deploying to Vercel
+
+`vercel.json` makes Vercel run `pnpm run build:vercel`. That script writes `.vercel/output` in
+Vercel's [Build Output API](https://vercel.com/docs/build-output-api/v3) format:
+the static site, `/api/generate` as a Node.js function (`server/vercel.ts` bundled into one
+plain-JS file), and the security headers. There is no `api/` folder on purpose, because Vercel's
+own TypeScript handling breaks on this project's `.ts` import paths.
+
+In the Vercel project, open **Settings → Environment Variables** and add `N8N_WEBHOOK_URL` (and
+`N8N_WEBHOOK_SECRET`), then redeploy. `.env` is not deployed. If the variable is missing,
+generation fails with "The server is not configured yet", and the function log shows why.
+`TRUST_PROXY` is not needed on Vercel.
+
+Vercel limits that shape the app:
+- **Request body ≤ 4.5 MB.** The browser re-encodes each photo before upload, so both fit
+  (see [Limits and errors](#limits-and-errors)).
+- **Response body ≤ 4.5 MB.** The n8n workflow's output image must stay under this size.
+- **Duration:** the function allows 150 s (`maxDuration`), which needs Fluid compute (the default
+  for new projects).
+- Rate limiting is kept in memory per function instance, so on Vercel it is best-effort.
 
 ## How it works
 
@@ -58,13 +80,16 @@ Browser ──POST /api/generate (image1, image2)──▶ server/generate.ts �
 | Rule | Limit | User sees |
 |---|---|---|
 | File types | JPEG, PNG, WebP, checked by file contents | "must be a JPEG, PNG or WebP image" |
-| File size | 10 MB each | "larger than 10 MB" |
+| File size (selection) | 10 MB each | "File is too large" |
+| Upload size | Before sending, each photo is re-encoded to ≤ 2048 px and ≤ 2 MB (JPEG, or WebP if it has transparency). This also applies EXIF rotation and strips metadata such as GPS location. | "too large to upload" (rare) |
+| Server file size | 10 MB each (Vercel's 4.5 MB request limit applies first) | "larger than 10 MB" |
 | Rate limit | 10 generations per IP per 15 min | "Too many requests…" (HTTP 429) |
 | Concurrency | 3 generations at once, server-wide | "The server is busy…" (HTTP 503) |
 | n8n timeout | 125 s | "The image service timed out…" (HTTP 504) |
 | n8n error or a non-image reply | n/a | Generic message (HTTP 502); details go to the server log only |
 
-The limits are constants at the top of `server/generate.ts` and in `shared/images.ts`.
+The limits are constants at the top of `server/generate.ts`, `src/prepareImage.ts` and
+`shared/images.ts`.
 
 ## Security
 
@@ -103,5 +128,7 @@ call n8n directly.
 | `N8N_WEBHOOK_URL is not set` when running `dev` or `start` | `.env` is missing; copy `.env.example`. |
 | `N8N_WEBHOOK_URL must use https` | Use the https URL (http works only for localhost test webhooks). |
 | `dist/ not found` on `pnpm start` | Run `pnpm build` first. |
+| "not available on this deployment (HTTP 404)" on Vercel | The deployment wasn't built with `build:vercel`. Check that `vercel.json` is deployed and the project's Build Command isn't overridden in its settings. |
+| "The server is not configured yet" on Vercel | `N8N_WEBHOOK_URL` isn't set in Vercel's Environment Variables (redeploy after adding it). |
 | Every request returns 429 behind a proxy | `TRUST_PROXY` isn't set, so all users share the proxy's IP. |
 | "The image service did not return an image" | The n8n workflow's last node must respond with the binary image, not JSON. The server log shows what it actually returned. |

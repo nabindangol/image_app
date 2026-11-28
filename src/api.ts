@@ -1,5 +1,6 @@
 import { isAcceptedType, MAX_FILE_BYTES } from "../shared/images.ts";
 import { GENERATE_URL } from "./config";
+import { prepareForUpload } from "./prepareImage";
 
 /** Returns an error message, or null if the file is acceptable. The server re-checks. */
 export function validateFile(file: File): string | null {
@@ -8,6 +9,13 @@ export function validateFile(file: File): string | null {
     return `File is too large. Maximum is ${MAX_FILE_BYTES / 1024 / 1024} MB.`;
   }
   return null;
+}
+
+/** For errors that don't come from our handler (e.g. the hosting platform). */
+function fallbackMessage(status: number): string {
+  if (status === 404) return "The image service is not available on this deployment (HTTP 404).";
+  if (status === 413) return "The images are too large to upload. Try smaller images.";
+  return `Generation failed (HTTP ${status}).`;
 }
 
 async function readErrorMessage(response: Response): Promise<string | null> {
@@ -24,17 +32,21 @@ export async function generateImage(
   image2: File,
   signal: AbortSignal,
 ): Promise<Blob> {
+  const [upload1, upload2] = await Promise.all([
+    prepareForUpload(image1, "person"),
+    prepareForUpload(image2, "item"),
+  ]);
+  signal.throwIfAborted();
+
   const formData = new FormData();
-  formData.append("image1", image1);
-  formData.append("image2", image2);
+  formData.append("image1", upload1);
+  formData.append("image2", upload2);
 
   // No Content-Type header: the browser sets multipart/form-data with its boundary.
   const response = await fetch(GENERATE_URL, { method: "POST", body: formData, signal });
 
   if (!response.ok) {
-    throw new Error(
-      (await readErrorMessage(response)) ?? `Generation failed (HTTP ${response.status}).`,
-    );
+    throw new Error((await readErrorMessage(response)) ?? fallbackMessage(response.status));
   }
 
   // The server has already verified the bytes; only accept its declared raster types.

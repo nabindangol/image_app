@@ -17,6 +17,7 @@ pnpm install
 pnpm dev       # Vite dev server; /api/generate is mounted by a plugin in vite.config.ts
 pnpm build     # tsc --noEmit (covers src/, server/, shared/) then vite build
 pnpm start     # node server/index.ts: serves dist/ + /api/generate (needs a build first)
+pnpm build:vercel  # build, then scripts/build-vercel.ts writes .vercel/output (what Vercel deploys)
 ```
 
 `dev`, `preview` and `start` all fail at startup unless `.env` sets `N8N_WEBHOOK_URL`. Copy `.env.example`.
@@ -25,9 +26,20 @@ There is no linter and no test suite. `pnpm build` is the correctness check. Nod
 
 ## Architecture
 
-**Trust boundary.** `server/generate.ts` is the only code that knows the webhook URL. It reads `N8N_WEBHOOK_URL`, `N8N_WEBHOOK_SECRET` and `TRUST_PROXY` from `.env` (git-ignored). The same `createGenerateHandler` runs in three places:
+**Trust boundary.** `server/generate.ts` is the only code that knows the webhook URL. It reads `N8N_WEBHOOK_URL`, `N8N_WEBHOOK_SECRET` and `TRUST_PROXY` from the environment. The same `createGenerateHandler` runs in three places:
 - the Vite dev and preview servers, through the `generateApi` plugin in `vite.config.ts`, which loads `.env` with `loadEnv(mode, cwd, "")`;
-- the production server, `server/index.ts`, which loads `.env` with `process.loadEnvFile`.
+- the production server, `server/index.ts`, which loads `.env` with `process.loadEnvFile`;
+- Vercel, through `server/vercel.ts`, which reads Vercel's project env vars at runtime, forces `TRUST_PROXY`, and builds its config lazily so a missing variable returns a 500 JSON error instead of crashing.
+
+**Vercel deployment.** `vercel.json` sets the build command to `build:vercel`. Then `scripts/build-vercel.ts` writes Build Output API v3 into `.vercel/output` (git-ignored):
+- `static/`, copied from `dist/`;
+- `functions/api/generate.func/index.mjs`, which is `server/vercel.ts` bundled by Vite into one plain-JS file with only `node:` imports;
+- `.vc-config.json`, with `shouldAddHelpers: false` so the raw request stream reaches our multipart parser, and `maxDuration` 150;
+- `config.json`, which carries `SECURITY_HEADERS` from `server/security-headers.ts` (shared with `server/index.ts`).
+
+Don't add an `api/` folder. Vercel's `@vercel/node` TypeScript pipeline fails on our `.ts` import specifiers and TypeScript 7.
+
+**Vercel limits.** Vercel caps request and response bodies at 4.5 MB. That is why `src/prepareImage.ts` re-encodes every upload in the browser, called from `generateImage` in `src/api.ts`. Each image is capped at 2048 px and 2 MB, using JPEG, or WebP when the image has transparency. Re-encoding also applies EXIF rotation and strips GPS and other metadata. Keep that step for every deploy target.
 
 Never expose these variables as `VITE_*`, because Vite embeds `VITE_*` values in the public bundle. After building, `grep -r n8n dist/` should find nothing.
 

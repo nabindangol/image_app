@@ -7,7 +7,8 @@
     "dev": "vite",
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
-    "start": "node server/index.ts"
+    "start": "node server/index.ts",
+    "build:vercel": "pnpm build && node scripts/build-vercel.ts"
   },
   "dependencies": {
     "@fontsource/jost": "^5.3.0",

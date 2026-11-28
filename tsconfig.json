@@ -28,6 +28,7 @@
     "src",
     "server",
     "shared",
+    "scripts",
     "vite.config.ts"
   ]
 }
