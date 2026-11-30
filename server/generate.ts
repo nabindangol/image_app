@@ -1,7 +1,8 @@
 // POST /api/generate: validates the upload, forwards it to the n8n webhook, and
 // returns the generated image. This is the only code that knows the webhook URL;
 // it runs inside the Vite dev/preview server and the production server (server/index.ts).
-// Callers must be signed in: the Supabase access token is checked before anything else runs.
+// Callers must be signed in and have paid: the Supabase access token and the caller's
+// purchases row are checked before anything else runs.
 
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { Readable } from "node:stream";
@@ -97,29 +98,54 @@ export function createGenerateHandler(config: GenerateConfig) {
     return true;
   }
 
-  /** Rejects the request unless it carries a live Supabase session (checked with Supabase itself). */
-  async function verifyUser(req: IncomingMessage): Promise<void> {
-    const match = /^Bearer\s+(\S+)$/i.exec(req.headers.authorization ?? "");
-    if (!match) throw new HttpError(401, "Please sign in to generate images.");
-
-    let response: Response;
+  /** GET from Supabase as the caller (publishable key + their token); network failure → 503. */
+  async function supabaseGet(path: string, token: string): Promise<Response> {
     try {
-      response = await fetch(`${config.supabaseUrl}/auth/v1/user`, {
-        headers: { apikey: config.supabaseKey, Authorization: `Bearer ${match[1]}` },
+      return await fetch(`${config.supabaseUrl}${path}`, {
+        headers: { apikey: config.supabaseKey, Authorization: `Bearer ${token}` },
         redirect: "error",
         signal: AbortSignal.timeout(AUTH_TIMEOUT_MS),
       });
     } catch (err) {
-      console.error("[generate] Supabase auth unreachable:", err);
+      console.error(`[generate] Supabase unreachable (${path}):`, err);
       throw new HttpError(503, "The sign-in service is unavailable. Please try again.");
     }
-    await response.body?.cancel();
-    if (response.status === 401 || response.status === 403) {
+  }
+
+  /**
+   * Rejects the request unless it carries a live Supabase session (checked with Supabase itself)
+   * for a user who has paid. The purchases row is read with the user's own token, so RLS applies;
+   * only the stripe-webhook edge function writes that table.
+   */
+  async function verifyPaidUser(req: IncomingMessage): Promise<void> {
+    const match = /^Bearer\s+(\S+)$/i.exec(req.headers.authorization ?? "");
+    if (!match) throw new HttpError(401, "Please sign in to generate images.");
+    const token = match[1];
+
+    const userResponse = await supabaseGet("/auth/v1/user", token);
+    if (userResponse.status === 401 || userResponse.status === 403) {
+      await userResponse.body?.cancel();
       throw new HttpError(401, "Your session has expired. Please sign in again.");
     }
-    if (!response.ok) {
-      console.error(`[generate] Supabase auth HTTP ${response.status}`);
+    const user = userResponse.ok ? ((await userResponse.json().catch(() => null)) as { id?: unknown } | null) : null;
+    if (!user || typeof user.id !== "string") {
+      await userResponse.body?.cancel().catch(() => {});
+      console.error(`[generate] Supabase auth HTTP ${userResponse.status}`);
       throw new HttpError(503, "The sign-in service is unavailable. Please try again.");
+    }
+
+    const purchaseResponse = await supabaseGet(
+      `/rest/v1/purchases?select=user_id&user_id=eq.${encodeURIComponent(user.id)}`,
+      token,
+    );
+    const rows = purchaseResponse.ok ? await purchaseResponse.json().catch(() => null) : null;
+    if (!Array.isArray(rows)) {
+      await purchaseResponse.body?.cancel().catch(() => {});
+      console.error(`[generate] Supabase purchases HTTP ${purchaseResponse.status}`);
+      throw new HttpError(503, "The payment check is unavailable. Please try again.");
+    }
+    if (rows.length === 0) {
+      throw new HttpError(402, "Payment required. Please complete checkout to start generating.");
     }
   }
 
@@ -168,7 +194,7 @@ export function createGenerateHandler(config: GenerateConfig) {
       if (!allowRequest(clientIp(req))) {
         throw new HttpError(429, "Too many requests. Please wait a few minutes and try again.");
       }
-      await verifyUser(req);
+      await verifyPaidUser(req);
       if (active >= MAX_CONCURRENT) {
         throw new HttpError(503, "The server is busy. Please try again shortly.");
       }

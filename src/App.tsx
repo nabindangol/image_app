@@ -4,6 +4,7 @@ import type { Session } from "@supabase/supabase-js";
 import AuthForm from "./components/AuthForm";
 import UploadSlot from "./components/UploadSlot";
 import OutputPanel from "./components/OutputPanel";
+import PaidAccess from "./components/PaidAccess";
 import { generateImage } from "./api";
 import { TIMEOUT_MS } from "./config";
 import { supabase } from "./supabase";
@@ -25,7 +26,7 @@ function useObjectUrl(blob: Blob | null): string | null {
 
 const NETWORK_ERROR = "Request timed out or network failed. Please try again.";
 
-/** Shell: shows the sign-in form until there is a Supabase session, then the try-on studio. */
+/** Shell: sign-in form until there is a Supabase session, then the paywall until paid, then the studio. */
 export default function App() {
   // undefined = still reading the stored session, null = signed out.
   const [session, setSession] = useState<Session | null | undefined>(undefined);
@@ -59,7 +60,13 @@ export default function App() {
       </header>
 
       <main className="mx-auto max-w-6xl px-4 pb-16 sm:px-6">
-        {session === undefined ? null : session ? <TryOn /> : <AuthForm />}
+        {session === undefined ? null : session ? (
+          <PaidAccess key={session.user.id} session={session}>
+            <TryOn />
+          </PaidAccess>
+        ) : (
+          <AuthForm />
+        )}
       </main>
     </div>
   );

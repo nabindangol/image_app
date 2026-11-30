@@ -37,6 +37,8 @@ There is no linter and no test suite. `pnpm build` is the correctness check. Nod
 - `.vc-config.json`, with `shouldAddHelpers: false` so the raw request stream reaches our multipart parser, and `maxDuration` 150;
 - `config.json`, which carries the headers from `securityHeaders()` in `server/security-headers.ts` (shared with `server/index.ts`).
 
+Vercel env vars: `VITE_SUPABASE_URL` and `VITE_SUPABASE_PUBLISHABLE_KEY` are needed at build time (Vite inlines them, and the CSP uses the URL), so a missing URL fails the build with `VITE_SUPABASE_URL is not set` — that is intended, not a bug. They must not be marked Sensitive (the build can't read those). The n8n vars are runtime only. Vercel reads vars when a build starts, so changes need a redeploy. The README's "Deploying to Vercel" table is the user-facing list; keep it in sync.
+
 Don't add an `api/` folder. Vercel's `@vercel/node` TypeScript pipeline fails on our `.ts` import specifiers and TypeScript 7.
 
 **Vercel limits.** Vercel caps request and response bodies at 4.5 MB. That is why `src/prepareImage.ts` re-encodes every upload in the browser, called from `generateImage` in `src/api.ts`. Each image is capped at 2048 px and 2 MB, using JPEG, or WebP when the image has transparency. Re-encoding also applies EXIF rotation and strips GPS and other metadata. Keep that step for every deploy target.
@@ -59,8 +61,11 @@ The limits (rate, concurrency, sizes, timeouts) are constants at the top of `ser
 **Outstanding security steps (owned by the user).**
 - The original webhook URL is in commit `6526189`, so it should be rotated in n8n. Don't rewrite history for it.
 - `N8N_WEBHOOK_SECRET` is not set yet, which needs Header Auth configured on the n8n Webhook node.
+- Supabase dashboard: Site URL set to the Vercel URL, `http://localhost:5173` in Redirect URLs, Confirm email kept on, and custom SMTP before real users sign up.
 
 The README's "Deployment checklist" tracks these. Update it when one is done.
+
+**Payments.** Access costs a one-off £9.99 through a Stripe Payment Link (`VITE_STRIPE_PAYMENT_LINK`, which is public). `src/components/PaidAccess.tsx` wraps `TryOn`. It reads the user's `public.purchases` row with the Supabase client. Without a row it shows the paywall, whose link carries `client_reference_id=<user id>` and `prefilled_email`. On return (`?checkout=success`) it polls for up to 30 s. The server enforces the same rule: `verifyPaidUser` in `server/generate.ts` reads `/rest/v1/purchases` with the user's own token and answers 402 when there is no row. Only the Supabase Edge Function `stripe-webhook` (`supabase/functions/`, Deno, outside tsconfig, deployed with verify_jwt off) writes `purchases`, using the built-in service-role key after verifying the Stripe signature and checking the Payment Link id (secrets `STRIPE_WEBHOOK_SECRET` and `STRIPE_PAYMENT_LINK_ID`). RLS on `purchases` allows select of a user's own row to `authenticated` only. This project doesn't auto-grant table privileges, so new tables need an explicit `grant`. The Stripe account in the MCP is test mode only; the README's "Payments" section lists the object ids. A real checkout charges a card, so in test mode use `4242 4242 4242 4242`.
 
 **Shared rules.** `shared/images.ts` (accepted types, the 10 MB limit, byte sniffing, file extensions) is imported by both the client and the server. The client's checks in `validateFile` and `UploadSlot` are only for user experience; the server's checks are the ones that are enforced.
 
