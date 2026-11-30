@@ -1,6 +1,7 @@
 // POST /api/generate: validates the upload, forwards it to the n8n webhook, and
 // returns the generated image. This is the only code that knows the webhook URL;
 // it runs inside the Vite dev/preview server and the production server (server/index.ts).
+// Callers must be signed in: the Supabase access token is checked before anything else runs.
 
 import type { IncomingMessage, ServerResponse } from "node:http";
 import { Readable } from "node:stream";
@@ -10,6 +11,9 @@ export interface GenerateConfig {
   webhookUrl: string;
   webhookSecret: string | undefined;
   trustProxy: boolean;
+  /** Supabase project URL and publishable key, used to check the caller's session. */
+  supabaseUrl: string;
+  supabaseKey: string;
 }
 
 const FIELDS = ["image1", "image2"] as const;
@@ -20,6 +24,7 @@ const RATE_LIMIT = 10; // generations per client IP per window
 const RATE_WINDOW_MS = 15 * 60_000;
 const MAX_CONCURRENT = 3; // generations in flight across all clients
 const SECRET_HEADER = "X-Webhook-Secret";
+const AUTH_TIMEOUT_MS = 10_000; // Supabase session check
 
 class HttpError extends Error {
   status: number;
@@ -29,15 +34,22 @@ class HttpError extends Error {
   }
 }
 
-export function readGenerateConfig(env: Record<string, string | undefined>): GenerateConfig {
-  const raw = env.N8N_WEBHOOK_URL;
-  if (!raw) {
-    throw new Error("N8N_WEBHOOK_URL is not set. Copy .env.example to .env and fill it in.");
-  }
+/** Reads a required https URL from env (http is allowed only for localhost test servers). */
+export function readHttpsUrl(env: Record<string, string | undefined>, name: string): URL {
+  const raw = env[name];
+  if (!raw) throw new Error(`${name} is not set. Copy .env.example to .env and fill it in.`);
   const url = new URL(raw);
   const isLocal = url.hostname === "localhost" || url.hostname === "127.0.0.1";
-  if (url.protocol !== "https:" && !isLocal) {
-    throw new Error("N8N_WEBHOOK_URL must use https.");
+  if (url.protocol !== "https:" && !isLocal) throw new Error(`${name} must use https.`);
+  return url;
+}
+
+export function readGenerateConfig(env: Record<string, string | undefined>): GenerateConfig {
+  const url = readHttpsUrl(env, "N8N_WEBHOOK_URL");
+  const supabaseUrl = readHttpsUrl(env, "VITE_SUPABASE_URL").origin;
+  const supabaseKey = env.VITE_SUPABASE_PUBLISHABLE_KEY;
+  if (!supabaseKey) {
+    throw new Error("VITE_SUPABASE_PUBLISHABLE_KEY is not set. Copy .env.example to .env and fill it in.");
   }
   const webhookSecret = env.N8N_WEBHOOK_SECRET || undefined;
   if (!webhookSecret) {
@@ -45,7 +57,13 @@ export function readGenerateConfig(env: Record<string, string | undefined>): Gen
       `[generate] N8N_WEBHOOK_SECRET is not set: the webhook is called without the ${SECRET_HEADER} header.`,
     );
   }
-  return { webhookUrl: url.href, webhookSecret, trustProxy: env.TRUST_PROXY === "1" };
+  return {
+    webhookUrl: url.href,
+    webhookSecret,
+    trustProxy: env.TRUST_PROXY === "1",
+    supabaseUrl,
+    supabaseKey,
+  };
 }
 
 export function createGenerateHandler(config: GenerateConfig) {
@@ -77,6 +95,32 @@ export function createGenerateHandler(config: GenerateConfig) {
     if (entry.count >= RATE_LIMIT) return false;
     entry.count++;
     return true;
+  }
+
+  /** Rejects the request unless it carries a live Supabase session (checked with Supabase itself). */
+  async function verifyUser(req: IncomingMessage): Promise<void> {
+    const match = /^Bearer\s+(\S+)$/i.exec(req.headers.authorization ?? "");
+    if (!match) throw new HttpError(401, "Please sign in to generate images.");
+
+    let response: Response;
+    try {
+      response = await fetch(`${config.supabaseUrl}/auth/v1/user`, {
+        headers: { apikey: config.supabaseKey, Authorization: `Bearer ${match[1]}` },
+        redirect: "error",
+        signal: AbortSignal.timeout(AUTH_TIMEOUT_MS),
+      });
+    } catch (err) {
+      console.error("[generate] Supabase auth unreachable:", err);
+      throw new HttpError(503, "The sign-in service is unavailable. Please try again.");
+    }
+    await response.body?.cancel();
+    if (response.status === 401 || response.status === 403) {
+      throw new HttpError(401, "Your session has expired. Please sign in again.");
+    }
+    if (!response.ok) {
+      console.error(`[generate] Supabase auth HTTP ${response.status}`);
+      throw new HttpError(503, "The sign-in service is unavailable. Please try again.");
+    }
   }
 
   async function callWebhook(files: File[], signal: AbortSignal) {
@@ -124,6 +168,7 @@ export function createGenerateHandler(config: GenerateConfig) {
       if (!allowRequest(clientIp(req))) {
         throw new HttpError(429, "Too many requests. Please wait a few minutes and try again.");
       }
+      await verifyUser(req);
       if (active >= MAX_CONCURRENT) {
         throw new HttpError(503, "The server is busy. Please try again shortly.");
       }

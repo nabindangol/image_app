@@ -1,6 +1,7 @@
 import { isAcceptedType, MAX_FILE_BYTES } from "../shared/images.ts";
 import { GENERATE_URL } from "./config";
 import { prepareForUpload } from "./prepareImage";
+import { supabase } from "./supabase";
 
 /** Returns an error message, or null if the file is acceptable. The server re-checks. */
 export function validateFile(file: File): string | null {
@@ -42,8 +43,17 @@ export async function generateImage(
   formData.append("image1", upload1);
   formData.append("image2", upload2);
 
+  // getSession() refreshes the access token if it has expired. The server checks it with Supabase.
+  const { data } = await supabase.auth.getSession();
+  if (!data.session) throw new Error("Please sign in to generate images.");
+
   // No Content-Type header: the browser sets multipart/form-data with its boundary.
-  const response = await fetch(GENERATE_URL, { method: "POST", body: formData, signal });
+  const response = await fetch(GENERATE_URL, {
+    method: "POST",
+    body: formData,
+    headers: { Authorization: `Bearer ${data.session.access_token}` },
+    signal,
+  });
 
   if (!response.ok) {
     throw new Error((await readErrorMessage(response)) ?? fallbackMessage(response.status));

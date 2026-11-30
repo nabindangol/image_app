@@ -7,12 +7,18 @@
 import { cp, mkdir, rm, writeFile } from "node:fs/promises";
 import { existsSync } from "node:fs";
 import { build } from "vite";
-import { SECURITY_HEADERS } from "../server/security-headers.ts";
+import { readHttpsUrl } from "../server/generate.ts";
+import { securityHeaders } from "../server/security-headers.ts";
 
 const OUT = ".vercel/output";
 const FUNCTION_DIR = `${OUT}/functions/api/generate.func`;
 
 if (!existsSync("dist/index.html")) throw new Error("dist/ not found. Run `pnpm build` first.");
+
+// On Vercel the project env vars are present at build time; locally fall back to .env.
+if (existsSync(".env")) process.loadEnvFile(".env");
+// The CSP must allow the Supabase origin or sign-in is blocked, so fail the build without it.
+const SECURITY_HEADERS = securityHeaders(readHttpsUrl(process.env, "VITE_SUPABASE_URL").origin);
 
 await rm(OUT, { recursive: true, force: true });
 await mkdir(OUT, { recursive: true });

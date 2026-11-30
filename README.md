@@ -1,7 +1,8 @@
 # Virtual Try-On
 
 Upload a person photo (`image1`) and an item photo (`image2`), such as a hat or jacket, and get back
-one image of the person wearing the item. The browser sends both photos to this app's own
+one image of the person wearing the item. Users sign in with email and password (Supabase Auth)
+before they can generate. The browser sends both photos to this app's own
 `/api/generate` endpoint. The server validates them, forwards them to an n8n webhook, and returns
 the image n8n generates. You can then view or download it.
 
@@ -22,13 +23,16 @@ cp .env.example .env   # then fill in the values below
 
 | Variable | Required | Purpose |
 |---|---|---|
+| `VITE_SUPABASE_URL` | yes | Supabase project URL. Public: the browser uses it to sign in, and the server uses it to check sessions. |
+| `VITE_SUPABASE_PUBLISHABLE_KEY` | yes | Supabase publishable key (`sb_publishable_…`). Public by design. |
 | `N8N_WEBHOOK_URL` | yes | The n8n webhook that generates the image. Must be https (http is allowed only for localhost). |
 | `N8N_WEBHOOK_SECRET` | recommended | Sent as the `X-Webhook-Secret` header. See [Webhook authentication](#webhook-authentication). |
 | `PORT` | no | Port for `pnpm start` (default `3000`). |
 | `TRUST_PROXY` | no | Set to `1` when running behind exactly one reverse proxy, so rate limiting uses the client IP from `X-Forwarded-For`. |
 
-These are read only by server code and are never sent to the browser. **Never rename them to
-`VITE_*`**, because Vite embeds `VITE_*` values in the public JavaScript bundle.
+The two `VITE_SUPABASE_*` values are meant to be public and end up in the bundle. The others are
+read only by server code and are never sent to the browser. **Never rename them to `VITE_*`**,
+because Vite embeds `VITE_*` values in the public JavaScript bundle.
 
 ## Run
 
@@ -48,8 +52,10 @@ the static site, `/api/generate` as a Node.js function (`server/vercel.ts` bundl
 plain-JS file), and the security headers. There is no `api/` folder on purpose, because Vercel's
 own TypeScript handling breaks on this project's `.ts` import paths.
 
-In the Vercel project, open **Settings → Environment Variables** and add `N8N_WEBHOOK_URL` (and
-`N8N_WEBHOOK_SECRET`), then redeploy. `.env` is not deployed. If the variable is missing,
+In the Vercel project, open **Settings → Environment Variables** and add `VITE_SUPABASE_URL`,
+`VITE_SUPABASE_PUBLISHABLE_KEY`, `N8N_WEBHOOK_URL` (and `N8N_WEBHOOK_SECRET`), then redeploy. The
+Supabase values are also needed at build time (the bundle and the CSP use them), so the build fails
+without them. `.env` is not deployed. If the variable is missing,
 generation fails with "The server is not configured yet", and the function log shows why.
 `TRUST_PROXY` is not needed on Vercel.
 
@@ -64,13 +70,17 @@ Vercel limits that shape the app:
 ## How it works
 
 ```
-Browser ──POST /api/generate (image1, image2)──▶ server/generate.ts ──POST + X-Webhook-Secret──▶ n8n
+Browser ──sign in (email + password)──▶ Supabase Auth ──▶ access token
+Browser ──POST /api/generate (image1, image2, Bearer token)──▶ server/generate.ts ──POST + X-Webhook-Secret──▶ n8n
    ▲                                                   │ validates upload and response
    └──────────────── image/png|jpeg|webp ◀─────────────┘
 ```
 
 - `src/`: React app (upload slots, result panel, request with a 130 s timeout).
-- `server/generate.ts`: the `/api/generate` handler, the only code that knows the webhook URL.
+- `src/components/AuthForm.tsx`, `src/supabase.ts`: sign-in and sign-up. `App` shows the form until
+  there is a session.
+- `server/generate.ts`: the `/api/generate` handler, the only code that knows the webhook URL. It
+  first checks the caller's access token with Supabase (`GET /auth/v1/user`).
   `vite.config.ts` mounts it for `dev`/`preview`, and `server/index.ts` mounts it for production.
 - `server/index.ts`: production server that serves `dist/` with security headers.
 - `shared/images.ts`: accepted image types, the size limit and byte checks, used by both sides.
@@ -83,6 +93,8 @@ Browser ──POST /api/generate (image1, image2)──▶ server/generate.ts �
 | File size (selection) | 10 MB each | "File is too large" |
 | Upload size | Before sending, each photo is re-encoded to ≤ 2048 px and ≤ 2 MB (JPEG, or WebP if it has transparency). This also applies EXIF rotation and strips metadata such as GPS location. | "too large to upload" (rare) |
 | Server file size | 10 MB each (Vercel's 4.5 MB request limit applies first) | "larger than 10 MB" |
+| Sign-in | A valid Supabase session is required | "Please sign in…" / "Your session has expired…" (HTTP 401) |
+| Sign-in check | Supabase must answer within 10 s | "The sign-in service is unavailable…" (HTTP 503) |
 | Rate limit | 10 generations per IP per 15 min | "Too many requests…" (HTTP 429) |
 | Concurrency | 3 generations at once, server-wide | "The server is busy…" (HTTP 503) |
 | n8n timeout | 125 s | "The image service timed out…" (HTTP 504) |
@@ -98,10 +110,20 @@ The limits are constants at the top of `server/generate.ts`, `src/prepareImage.t
 - Uploads are checked on the server and re-packed with generated file names before forwarding.
 - Only real PNG, JPEG or WebP images (up to 25 MB) are returned to the browser. SVG and other
   types are rejected.
-- The production server sends a strict Content-Security-Policy (`'self'` only), plus
+- The production server sends a strict Content-Security-Policy (`'self'`, plus the Supabase
+  project origin in `connect-src` for sign-in), plus
   `X-Frame-Options`, `X-Content-Type-Options`, `Referrer-Policy` and `Permissions-Policy`.
-  Fonts are self-hosted, so the app makes no third-party requests.
-- The app has **no login**: anyone who can reach it can generate images, within the limits above.
+  Fonts are self-hosted; the only third-party requests go to Supabase Auth.
+- **Login**: `/api/generate` rejects requests without a valid Supabase session. Anyone can create
+  an account, so the email-confirmation setting below is what stops throwaway sign-ups.
+
+### Supabase Auth settings (dashboard)
+
+1. **Authentication → URL Configuration**: set **Site URL** to the Vercel URL, and add
+   `http://localhost:5173` to **Redirect URLs** for local development. Confirmation emails link here.
+2. **Authentication → Providers → Email**: keep **Confirm email** on.
+3. Supabase's built-in mailer only sends a few emails per hour. Set up custom SMTP
+   (**Authentication → Emails → SMTP Settings**) before real users sign up.
 
 ### Webhook authentication
 
@@ -119,13 +141,16 @@ call n8n directly.
 - [ ] Set up webhook authentication (above).
 - [ ] Serve over HTTPS behind a reverse proxy, and set `TRUST_PROXY=1`. The app does not send HSTS
       itself, so add it at the proxy.
-- [ ] Put the app behind your organisation's sign-in if it is for internal use only.
+- [x] Require sign-in (Supabase email/password).
+- [ ] Configure the Supabase Auth settings above (Site URL, email confirmation, SMTP).
 
 ## Troubleshooting
 
 | Symptom | Cause |
 |---|---|
-| `N8N_WEBHOOK_URL is not set` when running `dev` or `start` | `.env` is missing; copy `.env.example`. |
+| `N8N_WEBHOOK_URL is not set` (or `VITE_SUPABASE_URL is not set`) when running `dev` or `start` | `.env` is missing or incomplete; copy `.env.example`. |
+| Sign-in fails with "Failed to fetch" in production | The CSP doesn't list the Supabase origin: the build ran with a different `VITE_SUPABASE_URL`. |
+| Confirmation email link opens localhost | Set the Site URL in Supabase (see above). |
 | `N8N_WEBHOOK_URL must use https` | Use the https URL (http works only for localhost test webhooks). |
 | `dist/ not found` on `pnpm start` | Run `pnpm build` first. |
 | "not available on this deployment (HTTP 404)" on Vercel | The deployment wasn't built with `build:vercel`. Check that `vercel.json` is deployed and the project's Build Command isn't overridden in its settings. |

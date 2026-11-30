@@ -6,7 +6,7 @@ import { existsSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import sirv from "sirv";
 import { createGenerateHandler, readGenerateConfig } from "./generate.ts";
-import { SECURITY_HEADERS } from "./security-headers.ts";
+import { securityHeaders } from "./security-headers.ts";
 
 const root = fileURLToPath(new URL("..", import.meta.url));
 const envFile = `${root}.env`;
@@ -18,7 +18,9 @@ if (!existsSync(distDir)) {
   process.exit(1);
 }
 
-const handleGenerate = createGenerateHandler(readGenerateConfig(process.env));
+const config = readGenerateConfig(process.env);
+const handleGenerate = createGenerateHandler(config);
+const SECURITY_HEADERS = securityHeaders(config.supabaseUrl);
 const serveStatic = sirv(distDir, { etag: true });
 
 const port = Number(process.env.PORT) || 3000;
